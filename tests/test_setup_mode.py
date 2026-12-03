@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from argparse import Namespace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from utils import netutils, setup
@@ -28,10 +28,9 @@ class SetupModeTest(unittest.TestCase):
         ):
             with (
                 self.subTest(banner=banner),
-                patch.object(setup.subprocess, "check_output", return_value=banner),
                 patch.object(setup.logger, "warning") as warn,
             ):
-                setup._check_pqc_openssl()
+                setup._check_pqc_openssl({"version": banner.decode("ascii")})
                 self.assertEqual(warn.call_count, 0 if compatible else 1)
 
     def test_masscan_ip_warns_for_kernel_address(self):
@@ -158,6 +157,84 @@ class SetupModeTest(unittest.TestCase):
         self.assertEqual(request.call_args.kwargs["data"]["capabilities"], ["masscan"])
         self.assertEqual(request.call_args.kwargs["data"]["masscan_families"], ["ipv4"])
         self.assertNotIn("capabilities", result["botinfo"])
+        self.assertNotIn("tool_versions", request.call_args.kwargs["data"])
+
+    def test_tool_versions_use_startup_beacon_and_preserve_executable_aliases(self):
+        """Send the actual launcher paths and version banners once to Island."""
+        config = {
+            "uid": "test-agent",
+            "ext_ip": "192.0.2.1",
+            "island": "https://example.invalid",
+            "agent_key": "test-only",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            nmap = Path(directory) / "nmap"
+            nmap.symlink_to("/usr/bin/snap")
+            paths = [str(nmap), "/usr/bin/masscan", "/usr/bin/openssl"]
+            with (
+                patch.object(
+                    setup, "locate_elf", side_effect=[(True, path) for path in paths]
+                ),
+                patch.object(
+                    setup, "_masscan_has_raw_socket_access", return_value=True
+                ),
+                patch.object(setup, "_masscan_supports_ipv6", return_value=False),
+                patch.object(setup, "get_ext_ips", return_value={4: "192.0.2.1"}),
+                patch.object(
+                    setup,
+                    "robust_request",
+                    side_effect=(
+                        {"tool_inventory": True, "tool_versions": True},
+                        {"message": "ready"},
+                    ),
+                ) as request,
+                patch.object(
+                    setup.subprocess,
+                    "check_output",
+                    side_effect=(
+                        b"OpenSSL 3.5.5 (Library: OpenSSL 3.5.5)\n",
+                        b"Nmap version 7.98\nCompiled with: ...",
+                        setup.subprocess.CalledProcessError(
+                            1,
+                            [paths[1], "--version"],
+                            output=b"\nMasscan version 1.3.2\n",
+                        ),
+                    ),
+                ) as probe,
+            ):
+                result = setup.setup(config, Namespace(setup=False))
+        expected = {
+            tool: {"path": path, "version": banner}
+            for tool, path, banner in zip(
+                ("nmap", "masscan", "openssl"),
+                paths,
+                (
+                    "Nmap version 7.98",
+                    "Masscan version 1.3.2",
+                    "OpenSSL 3.5.5 (Library: OpenSSL 3.5.5)",
+                ),
+            )
+        }
+        self.assertEqual(result["nmap_path"], str(nmap))
+        self.assertEqual(request.call_args.kwargs["data"]["tool_versions"], expected)
+        self.assertNotIn("tool_versions", result["botinfo"])
+        self.assertEqual(
+            [entry.args[0] for entry in probe.call_args_list],
+            [[paths[2], "version"], [paths[0], "--version"], [paths[1], "--version"]],
+        )
+
+    def test_unavailable_versions_keep_paths(self):
+        """Missing tools and timeouts do not stop the agent from reporting."""
+        with patch.object(
+            setup.subprocess,
+            "check_output",
+            side_effect=setup.subprocess.TimeoutExpired("masscan", 5),
+        ) as probe:
+            self.assertEqual(
+                setup._startup_tool_versions({"masscan_path": "/bin/masscan"}, None),
+                {"masscan": {"path": "/bin/masscan"}},
+            )
+            probe.assert_called_once()
 
     def test_legacy_island_registers_nmap_without_inventory_or_masscan_checks(self):
         """Verify legacy island registers nmap without inventory or masscan checks."""
@@ -176,7 +253,9 @@ class SetupModeTest(unittest.TestCase):
                 patch.object(netutils.requests, "post") as post,
                 patch.object(netutils.time, "sleep") as sleep,
                 patch.object(
-                    setup, "locate_elf", return_value=(True, "/test/nmap")
+                    setup,
+                    "locate_elf",
+                    side_effect=((True, "/test/nmap"), (False, None)),
                 ) as locate,
                 patch.object(setup, "_masscan_has_raw_socket_access") as raw_access,
             ):
@@ -187,12 +266,13 @@ class SetupModeTest(unittest.TestCase):
                 get.assert_called_once()
                 post.assert_called_once()
                 sleep.assert_not_called()
-                locate.assert_called_once_with("nmap")
+                self.assertEqual(locate.call_args_list, [call("nmap"), call("openssl")])
                 raw_access.assert_not_called()
                 self.assertEqual(result["capabilities"], ["nmap"])
                 self.assertNotIn("masscan_path", result)
                 payload = json.loads(post.call_args.kwargs["json"])
                 self.assertNotIn("capabilities", payload)
+                self.assertNotIn("tool_versions", payload)
                 self.assertEqual(payload["UID"], "test-agent")
                 self.assertEqual(payload["AGENT_KEY"], "test-only")
 
@@ -289,10 +369,9 @@ class SetupModeTest(unittest.TestCase):
             patch.object(
                 setup,
                 "locate_elf",
-                side_effect=((True, "/test/nmap"), (False, None)),
+                side_effect=((True, "/test/nmap"), (False, None), (False, None)),
             ),
             patch.object(setup, "robust_request") as register,
-            patch.object(setup.subprocess, "check_output", side_effect=FileNotFoundError),
             self.assertLogs("Plum_Agent", level="WARNING") as logs,
         ):
             result = setup.setup(config, args)

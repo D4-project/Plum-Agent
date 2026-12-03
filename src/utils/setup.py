@@ -21,33 +21,62 @@ from utils.scanhours import normalize_scanhours
 logger = logging.getLogger("Plum_Agent")
 
 
-def _check_pqc_openssl():
-    """Warn when the OpenSSL CLI on the Nmap agent's PATH is missing or too old."""
+def _tool_details(path, argument):
+    """Read a bounded version banner without making it a startup dependency."""
+    if not path or len(path) > 4096 or not path.isprintable():
+        return None
+    details = {"path": path}
     try:
         output = subprocess.check_output(
-            ["openssl", "version"], stderr=subprocess.DEVNULL, timeout=5
+            [path, argument], stderr=subprocess.STDOUT, timeout=5
         )
-    except FileNotFoundError:
-        reason = "openssl was not found on PATH"
+    except subprocess.CalledProcessError as error:
+        # Masscan 1.3.2 prints its version and exits with status 1.
+        output = error.output or b""
+        if error.returncode != 1 or not output.lstrip().startswith(b"Masscan version "):
+            return details
     except (OSError, subprocess.SubprocessError):
+        return details
+    for line in output.decode("utf-8", errors="replace").splitlines():
+        version = "".join(char for char in line if char.isprintable()).strip()[:256]
+        if version:
+            details["version"] = version
+            break
+    return details
+
+
+def _check_pqc_openssl(details):
+    """Warn when the discovered CLI cannot confirm post-quantum handshakes."""
+    if not details:
+        reason = "openssl was not found on PATH"
+    elif "version" not in details:
         reason = "could not run openssl version"
     else:
-        fields = output.split(maxsplit=2)
+        fields = details["version"].split(maxsplit=2)
         reason = "unrecognized output from openssl version"
-        if len(fields) >= 2 and fields[0] == b"OpenSSL":
-            installed = safe_log_value(fields[1].decode("ascii", errors="replace"))
-            reason = f"found OpenSSL {installed}"
+        if len(fields) >= 2 and fields[0] == "OpenSSL":
+            reason = f"found OpenSSL {safe_log_value(fields[1])}"
             try:
-                if Version(installed) >= Version("3.5.0"):
+                if Version(fields[1]) >= Version("3.5.0"):
                     return
             except InvalidVersion:
                 pass  # Older OpenSSL releases can have letter suffixes (e.g. 1.1.1w).
     logger.warning(
-        "cypher-audit.nse requires OpenSSL CLI 3.5.0 or later on this Nmap agent "
+        "cipher-audit.nse requires OpenSSL CLI 3.5.0 or later on this Nmap agent "
         "for post-quantum TLS confirmation (%s). Install it on the agent's PATH. "
         "Startup continues.",
         reason,
     )
+
+
+def _startup_tool_versions(config, openssl):
+    """Build the optional report from the same paths the agent will execute."""
+    versions = {
+        tool: _tool_details(config.get(f"{tool}_path"), "--version")
+        for tool in ("nmap", "masscan")
+    }
+    versions["openssl"] = openssl
+    return {tool: details for tool, details in versions.items() if details}
 
 
 def validate_masscan_ip(value, version=None):
@@ -159,16 +188,16 @@ def save_config(curr_config):
     logger.debug("Configuration saved")
 
 
-def _supports_tool_inventory(endpoint):
-    """Use the legacy protocol only when its optional discovery route is absent."""
+def _supported_tool_reports(endpoint):
+    """Read which tool reports Island accepts in its registration beacon."""
     try:
         info = robust_request(endpoint, max_retries=3, optional_endpoint=True)
     except EndpointUnavailable:
-        return False
+        return False, False
     if not isinstance(info, dict) or info.get("tool_inventory") is not True:
         logger.error("Could not determine the Island agent protocol")
         sys.exit(5)
-    return True
+    return True, info.get("tool_versions") is True
 
 
 def setup(cfg, cmd_args):
@@ -314,9 +343,12 @@ def setup(cfg, cmd_args):
 
     tools = ("nmap", "masscan")
     tool_inventory = True
+    report_versions = False
     if not cmd_args.setup:
         cfg["APIPATH"] = APIPath(cfg["island"])
-        tool_inventory = _supports_tool_inventory(cfg["APIPATH"].protocol)
+        tool_inventory, report_versions = _supported_tool_reports(
+            cfg["APIPATH"].protocol
+        )
         if not tool_inventory:
             logger.info(
                 "Legacy Island detected. Only Nmap is available for this session."
@@ -337,11 +369,12 @@ def setup(cfg, cmd_args):
         if not present:
             logger.info("%s not found on PATH", tool.capitalize())
             continue
-        path = os.path.realpath(path)
+        # Preserve invocation names such as /snap/bin/nmap (a launcher symlink).
+        path = os.path.abspath(path)
         if (
             tool == "masscan"
             and not cmd_args.setup
-            and not _masscan_has_raw_socket_access(path)
+            and not _masscan_has_raw_socket_access(os.path.realpath(path))
         ):
             logger.error(
                 "Masscan cannot open raw sockets. Run: sudo setcap cap_net_raw=eip %s",
@@ -354,8 +387,13 @@ def setup(cfg, cmd_args):
         logger.info("%s found in %s", tool.capitalize(), path)
 
     cfg["capabilities"] = capabilities
+    openssl = None
+    if "nmap" in capabilities or report_versions:
+        _, openssl_path = locate_elf("openssl")
+        if openssl_path:
+            openssl = _tool_details(os.path.abspath(openssl_path), "version")
     if "nmap" in capabilities:
-        _check_pqc_openssl()
+        _check_pqc_openssl(openssl)
     if not capabilities and not cmd_args.setup:
         if tool_inventory:
             logger.error(
@@ -443,6 +481,8 @@ def setup(cfg, cmd_args):
         logger.debug("Validation address %s", cfg.get("APIPATH").register)
 
         bot_report = dict(cfg["botinfo"])
+        if report_versions:
+            bot_report["tool_versions"] = _startup_tool_versions(cfg, openssl)
         if tool_inventory:
             bot_report["capabilities"] = list(capabilities)
             if "masscan" in capabilities:
