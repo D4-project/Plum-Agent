@@ -15,6 +15,25 @@ from utils import netutils, setup
 class SetupModeTest(unittest.TestCase):
     """Regression checks for setup mode test."""
 
+    def test_pqc_openssl_version_boundary(self):
+        """Check the scanner CLI version, including alternative TLS implementations."""
+        for banner, compatible in (
+            (b"OpenSSL 1.1.1w 11 Sep 2023", False),
+            (b"OpenSSL 3.4.9", False),
+            (b"LibreSSL 4.0.0", False),
+            (b"OpenSSL 3.5.0-alpha1", False),
+            (b"OpenSSL 3.5.0 8 Apr 2025", True),
+            (b"OpenSSL 3.10.0", True),
+            (b"OpenSSL 4.0.0", True),
+        ):
+            with (
+                self.subTest(banner=banner),
+                patch.object(setup.subprocess, "check_output", return_value=banner),
+                patch.object(setup.logger, "warning") as warn,
+            ):
+                setup._check_pqc_openssl()
+                self.assertEqual(warn.call_count, 0 if compatible else 1)
+
     def test_masscan_ip_warns_for_kernel_address(self):
         """IPv4/IPv6 kernel addresses are accepted with a single warning."""
         for address in ("192.0.2.10", "2001:db8::10"):
@@ -247,10 +266,12 @@ class SetupModeTest(unittest.TestCase):
         }
         with (
             patch.object(setup, "locate_elf") as locate,
+            patch.object(setup, "_check_pqc_openssl") as check_openssl,
             patch.object(setup, "robust_request") as request,
         ):
             self.assertIs(setup.setup(config, args), config)
         locate.assert_not_called()
+        check_openssl.assert_not_called()
         request.assert_not_called()
         self.assertNotIn("nmap_path", config)
 
@@ -271,8 +292,14 @@ class SetupModeTest(unittest.TestCase):
                 side_effect=((True, "/test/nmap"), (False, None)),
             ),
             patch.object(setup, "robust_request") as register,
+            patch.object(setup.subprocess, "check_output", side_effect=FileNotFoundError),
+            self.assertLogs("Plum_Agent", level="WARNING") as logs,
         ):
             result = setup.setup(config, args)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("OpenSSL CLI 3.5.0 or later", logs.output[0])
+        self.assertIn("openssl was not found on PATH", logs.output[0])
+        self.assertEqual(result["capabilities"], ["nmap"])
         register.assert_not_called()
         self.assertIs(result, config)
         self.assertEqual(result["logrotation"], 7)

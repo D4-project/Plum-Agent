@@ -18,6 +18,25 @@ Python 3.10 or >
 Git installed at runtime and a Git checkout, so the agent can report its tag or
 commit hash.
 
+### Post-quantum TLS scans
+
+Install the **OpenSSL CLI 3.5.0 or later** and `timeout` with `-k` support on
+the service account's `PATH` on every Nmap agent running `cypher-audit.nse`.
+Run these commands as that account to check the version and available groups.
+
+```sh
+openssl version
+openssl list -tls1_3 -tls-groups
+```
+
+During setup and startup, agents with Nmap enabled and available log a warning
+if the OpenSSL CLI is missing, older than 3.5.0, or its version cannot be read.
+Startup continues. To confirm a post-quantum result, the local OpenSSL build
+and its active providers must support a group selected by the server, such as
+`X25519MLKEM768`. If the server selects a post-quantum group and the agent
+cannot confirm any, the audit reports `Unknown`. Plum-Antibodies assigns
+`proto:pqc_ready` only for a confirmed handshake.
+
 ### Supported scanners
 
 Configure banner sources with `python src/agent.py -s --masscan-ip-v4 ADDRESS`

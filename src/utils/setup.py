@@ -10,14 +10,44 @@ import subprocess
 import ipaddress
 import json
 import yaml
+from packaging.version import InvalidVersion, Version
 from utils.meta import get_bot_info
-from utils.mutils import locate_elf, Dict2obj
+from utils.mutils import locate_elf, Dict2obj, safe_log_value
 from utils.netutils import EndpointUnavailable, get_ext_ip, get_ext_ips, robust_request
 from utils.logrotation import parse_logrotation
 from utils.scanparallel import parse_scanparallel, scanner_parallel_limits
 from utils.scanhours import normalize_scanhours
 
 logger = logging.getLogger("Plum_Agent")
+
+
+def _check_pqc_openssl():
+    """Warn when the OpenSSL CLI on the Nmap agent's PATH is missing or too old."""
+    try:
+        output = subprocess.check_output(
+            ["openssl", "version"], stderr=subprocess.DEVNULL, timeout=5
+        )
+    except FileNotFoundError:
+        reason = "openssl was not found on PATH"
+    except (OSError, subprocess.SubprocessError):
+        reason = "could not run openssl version"
+    else:
+        fields = output.split(maxsplit=2)
+        reason = "unrecognized output from openssl version"
+        if len(fields) >= 2 and fields[0] == b"OpenSSL":
+            installed = safe_log_value(fields[1].decode("ascii", errors="replace"))
+            reason = f"found OpenSSL {installed}"
+            try:
+                if Version(installed) >= Version("3.5.0"):
+                    return
+            except InvalidVersion:
+                pass  # Older OpenSSL releases can have letter suffixes (e.g. 1.1.1w).
+    logger.warning(
+        "cypher-audit.nse requires OpenSSL CLI 3.5.0 or later on this Nmap agent "
+        "for post-quantum TLS confirmation (%s). Install it on the agent's PATH. "
+        "Startup continues.",
+        reason,
+    )
 
 
 def validate_masscan_ip(value, version=None):
@@ -324,6 +354,8 @@ def setup(cfg, cmd_args):
         logger.info("%s found in %s", tool.capitalize(), path)
 
     cfg["capabilities"] = capabilities
+    if "nmap" in capabilities:
+        _check_pqc_openssl()
     if not capabilities and not cmd_args.setup:
         if tool_inventory:
             logger.error(
